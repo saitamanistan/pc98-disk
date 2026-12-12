@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build wheel and sdist
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build
+
+      - name: Package standalone archive
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist/pc98-disk-${TAG}
+          cp -r pc98-disk pc98_disk README.md SPEC.md BUILD.md TEST.md LICENSE pyproject.toml dist/pc98-disk-${TAG}/
+          (cd dist && zip -r pc98-disk-${TAG}.zip pc98-disk-${TAG})
+          tar -C dist -czf dist/pc98-disk-${TAG}.tar.gz pc98-disk-${TAG}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/*.zip
+          generate_release_notes: true

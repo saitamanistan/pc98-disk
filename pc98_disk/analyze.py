@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import struct
 from pathlib import Path
 
 from .fat import FatFs
 from .image import DiskImage, Geometry, open_image
+from .n88 import N88Fs, detect_n88_layout
 from .partition import is_valid_bpb
+
+_MBR_TYPE_HINTS = {
+    0x01: "FAT12",
+    0x04: "FAT16 (<=32MB)",
+    0x06: "FAT16 (>32MB)",
+    0x0B: "FAT32",
+    0x0C: "FAT32 (LBA)",
+    0x0E: "FAT16 (LBA)",
+}
 
 _D88_MEDIA_NAMES = {
     0x00: "2D",
@@ -158,7 +170,7 @@ def _analyze_pc98_partitions(img: DiskImage, geom: Geometry | None) -> list[str]
     if g is None:
         # Try common PC-98 sector sizes to inspect raw partition table
         for sec_sz in (512, 256):
-            for heads, spt in ((8, 17), (8, 33), (4, 17), (16, 63), (8, 32)):
+            for heads, spt in ((8, 17), (8, 33), (4, 17), (4, 33), (16, 63), (8, 32)):
                 cand = Geometry(0, heads, spt, sec_sz)
                 for toff in (sec_sz, 512, 256):
                     if toff + 512 <= img.size():
@@ -216,14 +228,126 @@ def _analyze_pc98_partitions(img: DiskImage, geom: Geometry | None) -> list[str]
     return lines
 
 
-def analyze_image(path: str | Path, chs: Geometry | None = None, show_all_tracks: bool = False) -> str:
-    """Return a human-readable structural analysis report for a PC-98 disk image."""
+def _analyze_mbr_partitions(img: DiskImage) -> list[str]:
+    if img.size() < 512:
+        return []
+    mbr = img.read_at(0, 512)
+    if mbr[510:512] != b"\x55\xAA":
+        return []
+    lines = ["MBR Partition Table at LBA 0 (IBM PC / PC-AT / DOS/V):"]
+    found = False
+    for idx in range(4):
+        entry = mbr[446 + idx * 16 : 446 + (idx + 1) * 16]
+        status, ptype = entry[0], entry[4]
+        lba_start, lba_count = struct.unpack_from("<II", entry, 8)
+        if ptype == 0 or lba_start == 0 or lba_count == 0:
+            continue
+        found = True
+        boot = "BOOT" if (status & 0x80) else "----"
+        hint = _MBR_TYPE_HINTS.get(ptype, "Unknown")
+        byte_off = lba_start * 512
+        lines.append(
+            f"  [{idx}] {boot} type=0x{ptype:02X}({hint}) status=0x{status:02X} "
+            f"LBA={lba_start}..{lba_start + lba_count - 1} off=0x{byte_off:X} size={(lba_count * 512) // 1024}KB"
+        )
+        lines.extend("      " + b for b in _analyze_bpb(img, byte_off, f"Part {idx}"))
+    return lines if found else []
+
+
+def _ipl_entry_hint(buf: bytes) -> str:
+    if len(buf) >= 2 and buf[0] == 0xEB:
+        rel = struct.unpack_from("<b", buf, 1)[0]
+        return f"JMP short +0x{(2 + rel) & 0xFFFF:X}"
+    if len(buf) >= 3 and buf[0] == 0xE9:
+        rel = struct.unpack_from("<h", buf, 1)[0]
+        return f"JMP near 0x{(3 + rel) & 0xFFFF:X}"
+    if len(buf) >= 1 and buf[0] == 0xFA:
+        return "CLI"
+    if len(buf) >= 2 and buf[0] in (0x31, 0x33) and buf[1] == 0xC0:
+        return "XOR AX,AX"
+    if len(buf) >= 3 and buf[0] == 0xB8:
+        imm = struct.unpack_from("<H", buf, 1)[0]
+        return f"MOV AX,0x{imm:04X}"
+    if len(buf) >= 1 and buf[0] == 0xEA:
+        return "JMP far"
+    return "unknown"
+
+
+def _extract_ascii_strings(buf: bytes, min_len: int = 4, limit: int = 4) -> list[str]:
+    found: list[str] = []
+    for m in re.finditer(rb"[\x20-\x7E]{%d,}" % min_len, buf):
+        s = m.group(0).decode("ascii", errors="ignore").strip()
+        if s and s not in found:
+            found.append(s)
+            if len(found) >= limit:
+                break
+    return found
+
+
+def _hexdump(buf: bytes, max_bytes: int = 256) -> list[str]:
+    lines: list[str] = []
+    data = buf[:max_bytes]
+    for off in range(0, len(data), 16):
+        chunk = data[off : off + 16]
+        hex_part = " ".join(f"{b:02X}" for b in chunk).ljust(47)
+        asc_part = "".join(chr(b) if 0x20 <= b <= 0x7E else "." for b in chunk)
+        lines.append(f"  {off:04X}: {hex_part}  |{asc_part}|")
+    return lines
+
+
+def _analyze_ipl(img: DiskImage, offset: int = 0, label: str = "IPL", show_dump: bool = False) -> list[str]:
+    sec_sz = img.geometry.sector_size if img.geometry else 512
+    read_len = min(max(sec_sz, 512), img.size() - offset)
+    if read_len <= 0:
+        return []
+    buf = img.read_at(offset, read_len)
+    if not any(buf):
+        return [f"{label}: empty (all zero, {read_len}B)"]
+
+    head_hex = " ".join(f"{b:02X}" for b in buf[:8])
+    entry_hint = _ipl_entry_hint(buf)
+    digest = hashlib.sha256(buf[: min(len(buf), 512)]).hexdigest()[:12]
+    sig_str = ""
+    if len(buf) >= 512:
+        sig = struct.unpack_from("<H", buf, 510)[0]
+        sig_str = f" sig=0x{sig:04X}"
+    strings = _extract_ascii_strings(buf[: min(len(buf), 512)])
+    str_part = f" strings={strings!r}" if strings else ""
+    lines = [f"{label}: {read_len}B entry={entry_hint!r} head=[{head_hex}]{sig_str} sha256={digest}{str_part}"]
+    if show_dump:
+        lines.extend(_hexdump(buf, max_bytes=min(len(buf), 512)))
+    return lines
+
+
+def analyze_image(
+    path: str | Path,
+    chs: Geometry | None = None,
+    show_all_tracks: bool = False,
+    show_ipl: bool = False,
+) -> str:
+    """Return a human-readable structural analysis report for a PC-98 or PC-AT/DOS/V disk image."""
     p = Path(path)
     with open_image(p, writable=False) as img:
         lines = _analyze_container_header(p, img, show_all_tracks=show_all_tracks)
+        lines.extend(_analyze_ipl(img, 0, label="Sector 0 IPL", show_dump=show_ipl))
         bpb_lines = _analyze_bpb(img, 0, "Sector 0")
         if bpb_lines:
             lines.extend(bpb_lines)
         else:
-            lines.extend(_analyze_pc98_partitions(img, chs))
+            n88_layout = detect_n88_layout(img)
+            if n88_layout is not None:
+                n88 = N88Fs(img, n88_layout)
+                d_start, d_count = n88_layout.dir_secs
+                lines.append(
+                    f"Filesystem: N88-BASIC ({n88_layout.name}) sys_track={n88_layout.sys_track} "
+                    f"dir=R{d_start}..{d_start + d_count - 1} id=R{n88_layout.id_sec} "
+                    f"fat={list(n88_layout.fat_secs)} spc={n88_layout.secs_per_clus} "
+                    f"bps={n88.bytes_per_sec} free={n88.free_bytes()}B"
+                )
+            else:
+                mbr_lines = _analyze_mbr_partitions(img)
+                if mbr_lines:
+                    lines.extend(mbr_lines)
+                else:
+                    lines.extend(_analyze_pc98_partitions(img, chs))
     return "\n".join(lines)

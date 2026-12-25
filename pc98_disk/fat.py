@@ -394,3 +394,265 @@ def format_fat12_fd(geom: Geometry, media_desc: int = 0xFE, sec_per_clus: int = 
     data[fat2_off : fat2_off + 3] = fat_init
 
     return bytes(data)
+
+
+def _calc_fat_secs(total_clusters: int, is_fat16: bool, sector_size: int) -> int:
+    if is_fat16:
+        fat_bytes = (total_clusters + 2) * 2
+    else:
+        fat_bytes = ((total_clusters + 2) * 3 + 1) // 2
+    return max(1, (fat_bytes + sector_size - 1) // sector_size)
+
+
+def _choose_fat_layout(
+    part_secs: int,
+    sector_size: int,
+    root_entries: int,
+    fs_type: str = "auto",
+    sec_per_clus: int | None = None,
+) -> tuple[bool, int, int]:
+    """Return (is_fat16, sec_per_clus, fat_secs) for a FAT12/FAT16 volume."""
+    rsvd_secs = 1
+    num_fats = 2
+    root_secs = (root_entries * 32 + sector_size - 1) // sector_size
+
+    if fs_type not in ("auto", "fat12", "fat16"):
+        raise ValueError(f"Unsupported filesystem type: {fs_type!r}")
+
+    def solve(is_fat16: bool, spc: int) -> int | None:
+        fat_secs = 1
+        for _ in range(16):
+            data_secs = part_secs - (rsvd_secs + num_fats * fat_secs + root_secs)
+            if data_secs <= 0:
+                return None
+            clusters = data_secs // spc
+            needed = _calc_fat_secs(clusters, is_fat16, sector_size)
+            if needed == fat_secs:
+                if is_fat16 and 4085 <= clusters <= 65524:
+                    return fat_secs
+                if not is_fat16 and 1 <= clusters < 4085:
+                    return fat_secs
+                return None
+            fat_secs = needed
+        return None
+
+    spc_candidates = [sec_per_clus] if sec_per_clus is not None else [1, 2, 4, 8, 16, 32, 64, 128]
+    if sec_per_clus is not None and (sec_per_clus <= 0 or (sec_per_clus & (sec_per_clus - 1)) != 0):
+        raise ValueError(f"sec_per_clus must be a power of 2: {sec_per_clus}")
+
+    if fs_type == "fat12":
+        for spc in spc_candidates:
+            fs = solve(False, spc)
+            if fs is not None:
+                return False, spc, fs
+        raise ValueError("Partition size is too large for FAT12")
+
+    if fs_type == "fat16":
+        for spc in spc_candidates:
+            fs = solve(True, spc)
+            if fs is not None:
+                return True, spc, fs
+        raise ValueError("Partition size is incompatible with FAT16")
+
+    # auto: prefer FAT16 for larger volumes (>= 4MB), otherwise FAT12
+    part_bytes = part_secs * sector_size
+    order = (True, False) if part_bytes >= 4 * 1024 * 1024 else (False, True)
+    for want_fat16 in order:
+        for spc in spc_candidates:
+            fs = solve(want_fat16, spc)
+            if fs is not None:
+                return want_fat16, spc, fs
+    raise ValueError("Could not compute a valid FAT12/FAT16 layout for this geometry")
+
+
+def format_pc98_hdd(
+    geom: Geometry,
+    label: str = "MS-DOS",
+    fs_type: str = "auto",
+    root_entries: int | None = None,
+    sec_per_clus: int | None = None,
+) -> bytes:
+    """Create a blank PC-98 HDD raw image with a partition table and FAT12/FAT16 partition."""
+    if geom.sector_size not in (256, 512):
+        raise ValueError(f"Unsupported HDD sector size: {geom.sector_size} (expected 256 or 512)")
+    if geom.cylinders < 2 or not (1 <= geom.heads <= 255) or not (1 <= geom.sectors <= 255):
+        raise ValueError(
+            f"Invalid HDD geometry: C={geom.cylinders} H={geom.heads} S={geom.sectors}"
+        )
+    if geom.cylinders > 65536:
+        raise ValueError(f"Cylinder count exceeds PC-98 16-bit CHS limit: {geom.cylinders}")
+
+    total_secs = geom.cylinders * geom.heads * geom.sectors
+    part_start_lba = geom.heads * geom.sectors  # Cylinder 1
+    part_secs = total_secs - part_start_lba
+    if part_secs <= 16:
+        raise ValueError("HDD image is too small for a FAT partition")
+
+    if root_entries is None:
+        root_entries = 512 if part_secs * geom.sector_size >= 16 * 1024 * 1024 else 256
+
+    is_fat16, spc, fat_secs = _choose_fat_layout(
+        part_secs, geom.sector_size, root_entries, fs_type=fs_type, sec_per_clus=sec_per_clus
+    )
+
+    disk = bytearray(total_secs * geom.sector_size)
+
+    # PC-98 partition table at sector 1 (offset = sector_size, 512B spanning 1 or 2 sectors)
+    part_bytes = part_secs * geom.sector_size
+    if is_fat16:
+        mid = 0x24 if part_bytes > 32 * 1024 * 1024 else 0x21
+    else:
+        mid = 0x20
+    entry = bytearray(32)
+    entry[0] = mid
+    entry[1] = 0x81  # active / bootable flag
+    struct.pack_into("<BBH", entry, 4, 0, 0, 1)  # IPL CHS
+    struct.pack_into("<BBH", entry, 8, 0, 0, 1)  # start CHS: C=1, H=0, S=0
+    struct.pack_into("<BBH", entry, 12, geom.sectors - 1, geom.heads - 1, geom.cylinders - 1)
+    name_bytes = label.encode("ascii", errors="replace")[:16]
+    entry[16 : 16 + len(name_bytes)] = name_bytes
+    disk[geom.sector_size : geom.sector_size + 32] = entry
+
+    # Partition BPB at Cylinder 1
+    part_off = part_start_lba * geom.sector_size
+    bpb = bytearray(geom.sector_size)
+    bpb[0:3] = b"\xEB\x3C\x90"
+    bpb[3:11] = b"PC98DISK"
+    tot_sec16 = part_secs if part_secs <= 0xFFFF else 0
+    tot_sec32 = 0 if part_secs <= 0xFFFF else part_secs
+    struct.pack_into(
+        "<HBHBHHBHHHII",
+        bpb,
+        11,
+        geom.sector_size,
+        spc,
+        1,              # reserved sectors
+        2,              # num FATs
+        root_entries,
+        tot_sec16,
+        0xF8,           # fixed disk media descriptor
+        fat_secs,
+        geom.sectors,
+        geom.heads,
+        part_start_lba, # hidden sectors
+        tot_sec32,
+    )
+    bpb[36] = 0x80
+    bpb[38] = 0x29
+    struct.pack_into("<I", bpb, 39, 0x19980981)
+    vol_label = label.upper().encode("ascii", errors="replace")[:11].ljust(11, b" ")
+    bpb[43:54] = vol_label
+    bpb[54:62] = b"FAT16   " if is_fat16 else b"FAT12   "
+    if geom.sector_size >= 512:
+        bpb[510:512] = b"\x55\xAA"
+    disk[part_off : part_off + geom.sector_size] = bpb
+
+    # Initialize both FAT tables
+    fat_init = b"\xF8\xFF\xFF\xFF" if is_fat16 else b"\xF8\xFF\xFF"
+    fat_bytes = fat_secs * geom.sector_size
+    fat1_off = part_off + geom.sector_size
+    fat2_off = fat1_off + fat_bytes
+    disk[fat1_off : fat1_off + len(fat_init)] = fat_init
+    disk[fat2_off : fat2_off + len(fat_init)] = fat_init
+
+    return bytes(disk)
+
+
+def _encode_mbr_chs(lba: int, heads: int, sectors: int) -> bytes:
+    """Encode an LBA into 3-byte MBR CHS tuple (clamped at C=1023)."""
+    cyl = lba // (heads * sectors)
+    rem = lba % (heads * sectors)
+    head = rem // sectors
+    sec = (rem % sectors) + 1
+    if cyl > 1023:
+        cyl, head, sec = 1023, heads - 1, sectors
+    return bytes([head & 0xFF, ((cyl >> 2) & 0xC0) | (sec & 0x3F), cyl & 0xFF])
+
+
+def format_mbr_hdd(
+    geom: Geometry,
+    label: str = "DOSV",
+    fs_type: str = "auto",
+    root_entries: int | None = None,
+    sec_per_clus: int | None = None,
+) -> bytes:
+    """Create a blank IBM PC/AT (DOS/V) HDD raw image with an MBR and FAT12/FAT16 partition."""
+    if geom.sector_size != 512:
+        raise ValueError(f"MBR HDD requires 512-byte sectors (got {geom.sector_size})")
+    if geom.cylinders < 2 or not (1 <= geom.heads <= 255) or not (1 <= geom.sectors <= 63):
+        raise ValueError(
+            f"Invalid MBR HDD geometry: C={geom.cylinders} H={geom.heads} S={geom.sectors}"
+        )
+
+    total_secs = geom.cylinders * geom.heads * geom.sectors
+    part_start_lba = geom.sectors  # Track 1 (standard MBR alignment)
+    part_secs = total_secs - part_start_lba
+    if part_secs <= 16:
+        raise ValueError("HDD image is too small for a FAT partition")
+
+    if root_entries is None:
+        root_entries = 512 if part_secs * 512 >= 16 * 1024 * 1024 else 256
+
+    is_fat16, spc, fat_secs = _choose_fat_layout(
+        part_secs, 512, root_entries, fs_type=fs_type, sec_per_clus=sec_per_clus
+    )
+
+    disk = bytearray(total_secs * 512)
+
+    # MBR partition entry 0 at offset 446
+    part_bytes = part_secs * 512
+    if is_fat16:
+        part_type = 0x06 if part_bytes > 32 * 1024 * 1024 else 0x04
+    else:
+        part_type = 0x01
+    entry = bytearray(16)
+    entry[0] = 0x80  # active / bootable
+    entry[1:4] = _encode_mbr_chs(part_start_lba, geom.heads, geom.sectors)
+    entry[4] = part_type
+    entry[5:8] = _encode_mbr_chs(part_start_lba + part_secs - 1, geom.heads, geom.sectors)
+    struct.pack_into("<II", entry, 8, part_start_lba, part_secs)
+    disk[446:462] = entry
+    disk[510:512] = b"\x55\xAA"
+
+    # Partition BPB
+    part_off = part_start_lba * 512
+    bpb = bytearray(512)
+    bpb[0:3] = b"\xEB\x3C\x90"
+    bpb[3:11] = b"MSDOS5.0"
+    tot_sec16 = part_secs if part_secs <= 0xFFFF else 0
+    tot_sec32 = 0 if part_secs <= 0xFFFF else part_secs
+    struct.pack_into(
+        "<HBHBHHBHHHII",
+        bpb,
+        11,
+        512,
+        spc,
+        1,
+        2,
+        root_entries,
+        tot_sec16,
+        0xF8,
+        fat_secs,
+        geom.sectors,
+        geom.heads,
+        part_start_lba,
+        tot_sec32,
+    )
+    bpb[36] = 0x80
+    bpb[38] = 0x29
+    struct.pack_into("<I", bpb, 39, 0x19950824)
+    vol_label = label.upper().encode("ascii", errors="replace")[:11].ljust(11, b" ")
+    bpb[43:54] = vol_label
+    bpb[54:62] = b"FAT16   " if is_fat16 else b"FAT12   "
+    bpb[510:512] = b"\x55\xAA"
+    disk[part_off : part_off + 512] = bpb
+
+    # Initialize both FAT tables
+    fat_init = b"\xF8\xFF\xFF\xFF" if is_fat16 else b"\xF8\xFF\xFF"
+    fat_bytes = fat_secs * 512
+    fat1_off = part_off + 512
+    fat2_off = fat1_off + fat_bytes
+    disk[fat1_off : fat1_off + len(fat_init)] = fat_init
+    disk[fat2_off : fat2_off + len(fat_init)] = fat_init
+
+    return bytes(disk)

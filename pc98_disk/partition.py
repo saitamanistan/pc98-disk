@@ -16,6 +16,7 @@ class Partition:
     sid: int
     byte_offset: int
     byte_size: int | None
+    scheme: str = "pc98"
 
 
 def is_valid_bpb(sector: bytes) -> bool:
@@ -69,13 +70,42 @@ def _parse_pc98_table(
     return parts
 
 
+def _parse_mbr_table(img: DiskImage) -> list[Partition]:
+    """Parse an IBM PC / PC-AT / DOS/V MBR partition table at LBA 0 (512B sectors)."""
+    if img.size() < 512:
+        return []
+    mbr = img.read_at(0, 512)
+    if mbr[510:512] != b"\x55\xAA":
+        return []
+    parts: list[Partition] = []
+    for idx in range(4):
+        entry = mbr[446 + idx * 16 : 446 + (idx + 1) * 16]
+        status = entry[0]
+        part_type = entry[4]
+        lba_start, lba_count = struct.unpack_from("<II", entry, 8)
+        if part_type == 0 or lba_start == 0 or lba_count == 0:
+            continue
+        byte_off = lba_start * 512
+        byte_sz = lba_count * 512
+        if byte_off + 512 <= img.size():
+            bpb = img.read_at(byte_off, 512)
+            if is_valid_bpb(bpb):
+                parts.append(Partition(idx, f"MBR{idx}", part_type, status, byte_off, byte_sz, scheme="mbr"))
+    return parts
+
+
 def detect_partitions(
     img: DiskImage, geometry_override: Geometry | None = None
 ) -> list[Partition]:
-    """Detect FAT partitions in a PC-98 FD or HDD image."""
+    """Detect FAT partitions in a PC-98 or IBM PC/AT (MBR) FD or HDD image."""
     sec0 = img.read_at(0, min(512, img.size()))
     if is_valid_bpb(sec0):
-        return [Partition(0, "FLOPPY/RAW", 0, 0, 0, img.size())]
+        return [Partition(0, "FLOPPY/RAW", 0, 0, 0, img.size(), scheme="superfloppy")]
+
+    # Check IBM PC/AT MBR partition table first when signature 0x55AA is present
+    mbr_parts = _parse_mbr_table(img)
+    if mbr_parts:
+        return mbr_parts
 
     geom = geometry_override or img.geometry
     candidates: list[Geometry] = []
@@ -84,7 +114,7 @@ def detect_partitions(
     else:
         # Common PC-98 IDE/SASI geometries for raw HDD images without headers
         for sec_size in (512, 256):
-            for heads, spt in ((8, 17), (8, 33), (4, 17), (16, 63), (8, 32)):
+            for heads, spt in ((8, 17), (8, 33), (4, 17), (4, 33), (16, 63), (8, 32)):
                 candidates.append(Geometry(0, heads, spt, sec_size))
 
     for g in candidates:

@@ -190,6 +190,262 @@ class TestPc98Disk(unittest.TestCase):
                 fs = FatFs(img, 0)
                 self.assertEqual(fs.read_file("/XFERTSR.EXE"), b"TESTMIXED" * 200)
 
+    def test_mkhd_512_and_256_byte_sectors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "AUTOEXEC.BAT"
+            src.write_bytes(b"ECHO HELLO\r\n")
+
+            cases = [
+                ("hdd512.hdi", ["--size", "5", "--sector-size", "512"], 512, "FAT16"),
+                ("hdd512.nhd", ["--size", "2", "--sector-size", "512", "--fs", "fat12"], 512, "FAT12"),
+                ("hdd256.hdi", ["--size", "5", "--sector-size", "256"], 256, "FAT16"),
+                ("hdd256.img", ["--size", "2", "--sector-size", "256"], 256, "FAT12"),
+            ]
+            for name, extra_args, expected_bps, expected_fat in cases:
+                img_path = tmp / name
+                self.assertEqual(main(["mkhd", str(img_path), *extra_args, "--name", "DOS98"]), 0)
+                self.assertEqual(main(["info", str(img_path)]), 0)
+                self.assertEqual(main(["analyze", str(img_path)]), 0)
+                self.assertEqual(main(["put", str(img_path), str(src), "/AUTOEXEC.BAT"]), 0)
+                self.assertEqual(main(["mkdir", str(img_path), "/SYS"]), 0)
+                self.assertEqual(main(["put", str(img_path), str(src), "/SYS/COPY.BAT"]), 0)
+
+                out = tmp / f"out_{name}.bat"
+                self.assertEqual(main(["get", str(img_path), "/SYS/COPY.BAT", str(out)]), 0)
+                self.assertEqual(out.read_bytes(), b"ECHO HELLO\r\n")
+
+                with open_image(img_path) as img:
+                    parts = detect_partitions(img)
+                    self.assertEqual(len(parts), 1)
+                    self.assertEqual(parts[0].name, "DOS98")
+                    fs = FatFs(img, parts[0].byte_offset)
+                    self.assertEqual(fs.bytes_per_sec, expected_bps)
+                    self.assertEqual(fs.fat_type, expected_fat)
+                    self.assertEqual(fs.read_file("/AUTOEXEC.BAT"), b"ECHO HELLO\r\n")
+
+                self.assertEqual(main(["rm", str(img_path), "/AUTOEXEC.BAT"]), 0)
+
+    def test_mkfd_256_byte_sectors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "HELLO.BAS"
+            src.write_bytes(b"10 PRINT \"HI\"\r\n")
+
+            for fd_type, ext in (("2d256", ".img"), ("2dd256", ".fdi"), ("2hd256", ".d88")):
+                img_path = tmp / f"fd_{fd_type}{ext}"
+                self.assertEqual(main(["mkfd", str(img_path), "--type", fd_type]), 0)
+                self.assertEqual(main(["put", str(img_path), str(src), "/HELLO.BAS"]), 0)
+                with open_image(img_path) as img:
+                    fs = FatFs(img, 0)
+                    self.assertEqual(fs.bytes_per_sec, 256)
+                    self.assertEqual(fs.read_file("/HELLO.BAS"), b"10 PRINT \"HI\"\r\n")
+                self.assertEqual(main(["rm", str(img_path), "/HELLO.BAS"]), 0)
+
+    def test_n88_basic_fd_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            payload = b"10 PRINT \"N88\"\r\n" + b"20 GOTO 10\r\n" * 40
+            src = tmp / "TEST.BAS"
+            src.write_bytes(payload)
+
+            for media, ext in (("2d", ".img"), ("2dd", ".fdi"), ("2hd", ".d88")):
+                img_path = tmp / f"n88_{media}{ext}"
+                self.assertEqual(main(["mkfd", str(img_path), "--type", media, "--fs", "n88"]), 0)
+                self.assertEqual(main(["info", str(img_path)]), 0)
+                self.assertEqual(main(["analyze", str(img_path)]), 0)
+                self.assertEqual(main(["put", str(img_path), str(src), "TEST.BAS"]), 0)
+                self.assertEqual(main(["ls", str(img_path)]), 0)
+
+                out = tmp / f"out_n88_{media}.bas"
+                self.assertEqual(main(["get", str(img_path), "TEST.BAS", str(out)]), 0)
+                # N88-BASIC pads the final sector with zeros
+                self.assertTrue(out.read_bytes().startswith(payload))
+                self.assertEqual(len(out.read_bytes()) % 256, 0)
+
+                report = analyze_image(img_path)
+                self.assertIn(f"N88-BASIC ({media})", report)
+
+                self.assertEqual(main(["rm", str(img_path), "TEST.BAS"]), 0)
+                # Confirm file was deleted
+                with open_image(img_path) as img:
+                    from pc98_disk.n88 import N88Fs, detect_n88_layout
+
+                    layout = detect_n88_layout(img)
+                    self.assertIsNotNone(layout)
+                    assert layout is not None
+                    n88 = N88Fs(img, layout)
+                    self.assertEqual(n88.list_dir("/"), [])
+
+    def test_sys_and_boot_from_fd_hdd_and_zip(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            kernel = b"FREEDOS98_KERNEL_OK"
+            command = b"FREEDOS98_CMD_OK"
+            k_file = tmp / "KERNEL.SYS"
+            c_file = tmp / "COMMAND.COM"
+            k_file.write_bytes(kernel)
+            c_file.write_bytes(command)
+
+            # 1) FD -> FD via mkfd --boot-from
+            src_fd = tmp / "src_boot.fdi"
+            self.assertEqual(main(["mkfd", str(src_fd), "--type", "2hd"]), 0)
+            self.assertEqual(main(["put", str(src_fd), str(k_file), "/KERNEL.SYS"]), 0)
+            self.assertEqual(main(["put", str(src_fd), str(c_file), "/COMMAND.COM"]), 0)
+            with open_image(src_fd, writable=True) as img:
+                vbr = bytearray(img.read_at(0, 1024))
+                vbr[62:70] = b"BOOTCODE"
+                img.write_at(0, bytes(vbr))
+
+            dst_fd = tmp / "dst_boot.d88"
+            self.assertEqual(main(["mkfd", str(dst_fd), "--type", "2hd", "--boot-from", str(src_fd)]), 0)
+            with open_image(dst_fd) as img:
+                vbr = img.read_at(0, 1024)
+                self.assertEqual(vbr[3:11], b"PC98DISK")
+                self.assertEqual(vbr[62:70], b"BOOTCODE")
+                fs = FatFs(img, 0)
+                self.assertEqual(fs.read_file("/KERNEL.SYS"), kernel)
+                self.assertEqual(fs.read_file("/COMMAND.COM"), command)
+
+            # 2) ZIP -> FD on-the-fly
+            boot_zip = tmp / "freedos98.zip"
+            with zipfile.ZipFile(boot_zip, "w") as zf:
+                zf.write(k_file, arcname="KERNEL.SYS")
+                zf.write(c_file, arcname="COMMAND.COM")
+
+            zip_fd = tmp / "zip_boot.fdi"
+            self.assertEqual(main(["mkfd", str(zip_fd), "--type", "2hd", "--boot-from", str(boot_zip)]), 0)
+            with open_image(zip_fd) as img:
+                fs = FatFs(img, 0)
+                self.assertEqual(fs.read_file("/KERNEL.SYS"), kernel)
+                self.assertEqual(fs.read_file("/COMMAND.COM"), command)
+
+            # 3) HDD -> HDD via sys (copies IPL + VBR boot code + system files, keeps target BPB)
+            src_hd = tmp / "src_hd.hdi"
+            self.assertEqual(main(["mkhd", str(src_hd), "--size", "2", "--name", "SRC"]), 0)
+            self.assertEqual(main(["put", str(src_hd), str(k_file), "/KERNEL.SYS"]), 0)
+            with open_image(src_hd, writable=True) as img:
+                ipl = bytearray(512)
+                ipl[0:8] = b"HD_IPL98"
+                img.write_at(0, bytes(ipl))
+                p0 = detect_partitions(img)[0]
+                vbr = bytearray(img.read_at(p0.byte_offset, 512))
+                vbr[62:70] = b"HD_VBR98"
+                img.write_at(p0.byte_offset, bytes(vbr))
+
+            dst_hd = tmp / "dst_hd.hdi"
+            self.assertEqual(main(["mkhd", str(dst_hd), "--size", "5", "--name", "DST"]), 0)
+            self.assertEqual(main(["sys", str(dst_hd), "--from", str(src_hd)]), 0)
+            with open_image(dst_hd) as img:
+                self.assertEqual(img.read_at(0, 8), b"HD_IPL98")
+                p0 = detect_partitions(img)[0]
+                vbr = img.read_at(p0.byte_offset, 512)
+                self.assertEqual(vbr[62:70], b"HD_VBR98")
+                fs = FatFs(img, p0.byte_offset)
+                self.assertEqual(fs.fat_type, "FAT16")  # destination BPB preserved
+                self.assertEqual(fs.read_file("/KERNEL.SYS"), kernel)
+
+    def test_mbr_dosv_hdd_and_sys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "CONFIG.SYS"
+            src.write_bytes(b"DOS=HIGH,UMB\r\n")
+            kernel = tmp / "KERNEL.SYS"
+            kernel.write_bytes(b"FREEDOS_AT_KERNEL")
+
+            # Create 2MB FAT12 and 5MB FAT16 MBR (PC-AT / DOS/V) raw HDD images
+            src_mbr = tmp / "dosv_src.img"
+            self.assertEqual(main(["mkhd", str(src_mbr), "--scheme", "mbr", "--size", "2", "--name", "DOSV"]), 0)
+            self.assertEqual(main(["put", str(src_mbr), str(kernel), "/KERNEL.SYS"]), 0)
+            with open_image(src_mbr, writable=True) as img:
+                mbr = bytearray(img.read_at(0, 512))
+                mbr[0:8] = b"AT_MBR00"
+                img.write_at(0, bytes(mbr))
+                p0 = detect_partitions(img)[0]
+                self.assertEqual(p0.scheme, "mbr")
+                vbr = bytearray(img.read_at(p0.byte_offset, 512))
+                vbr[62:70] = b"AT_VBR00"
+                img.write_at(p0.byte_offset, bytes(vbr))
+
+            dst_mbr = tmp / "dosv_dst.img"
+            self.assertEqual(main(["mkhd", str(dst_mbr), "--scheme", "mbr", "--size", "5", "--name", "DOSV16"]), 0)
+            self.assertEqual(main(["put", str(dst_mbr), str(src), "/CONFIG.SYS"]), 0)
+            self.assertEqual(main(["sys", str(dst_mbr), "--from", str(src_mbr)]), 0)
+            self.assertEqual(main(["info", str(dst_mbr)]), 0)
+            report = analyze_image(dst_mbr)
+            self.assertIn("MBR Partition Table", report)
+            self.assertIn("FAT16", report)
+
+            with open_image(dst_mbr) as img:
+                mbr = img.read_at(0, 512)
+                self.assertEqual(mbr[0:8], b"AT_MBR00")
+                self.assertEqual(mbr[510:512], b"\x55\xAA")
+                p0 = detect_partitions(img)[0]
+                self.assertEqual(p0.scheme, "mbr")
+                self.assertEqual(p0.mid, 0x04)  # FAT16 (<=32MB) preserved from destination MBR
+                vbr = img.read_at(p0.byte_offset, 512)
+                self.assertEqual(vbr[62:70], b"AT_VBR00")
+                fs = FatFs(img, p0.byte_offset)
+                self.assertEqual(fs.fat_type, "FAT16")
+                self.assertEqual(fs.read_file("/KERNEL.SYS"), b"FREEDOS_AT_KERNEL")
+                self.assertEqual(fs.read_file("/CONFIG.SYS"), b"DOS=HIGH,UMB\r\n")
+
+    def test_analyze_ipl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hdi = tmp / "ipl_test.hdi"
+            self.assertEqual(main(["mkhd", str(hdi), "--size", "2"]), 0)
+            empty_report = analyze_image(hdi)
+            self.assertIn("Sector 0 IPL: empty", empty_report)
+
+            with open_image(hdi, writable=True) as img:
+                ipl = bytearray(512)
+                ipl[0] = 0xFA  # CLI
+                ipl[16:29] = b"PC98_IPL_TEST"
+                ipl[510:512] = b"\x55\xAA"
+                img.write_at(0, bytes(ipl))
+
+            report = analyze_image(hdi, show_ipl=True)
+            self.assertIn("entry='CLI'", report)
+            self.assertIn("sig=0xAA55", report)
+            self.assertIn("PC98_IPL_TEST", report)
+            self.assertIn("0000: FA 00", report)
+
+    def test_mkhd_size_units(self) -> None:
+        from pc98_disk.cli import _parse_size
+
+        self.assertEqual(_parse_size("20"), 20 * 1024 * 1024)
+        self.assertEqual(_parse_size("20M"), 20 * 1024 * 1024)
+        self.assertEqual(_parse_size("512k"), 512 * 1024)
+        self.assertEqual(_parse_size("1G"), 1024 * 1024 * 1024)
+        self.assertEqual(_parse_size("1.5M"), int(1.5 * 1024 * 1024))
+        self.assertEqual(_parse_size("2048KB"), 2048 * 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "small_k.hdi"
+            self.assertEqual(main(["mkhd", str(img_path), "--size", "512K"]), 0)
+            with open_image(img_path) as img:
+                self.assertGreaterEqual(img.size(), 512 * 1024)
+                self.assertEqual(len(detect_partitions(img)), 1)
+
+    def test_hdd_presets_and_presets_cmd(self) -> None:
+        self.assertEqual(main(["presets"]), 0)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sasi = tmp / "sasi10.hdi"
+            self.assertEqual(main(["mkhd", str(sasi), "--preset", "sasi10"]), 0)
+            with open_image(sasi) as img:
+                assert img.geometry is not None
+                self.assertEqual(img.geometry.sector_size, 256)
+                self.assertEqual(detect_partitions(img)[0].scheme, "pc98")
+
+            dosv = tmp / "dosv20.img"
+            self.assertEqual(main(["mkhd", str(dosv), "--preset", "dosv20"]), 0)
+            with open_image(dosv) as img:
+                self.assertEqual(detect_partitions(img)[0].scheme, "mbr")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pc98-disk"
-version = "0.1.1"
+version = "0.2.0"
 description = "PC-98 disk image CLI tool (.img/.fdi/.hdi/.nhd/.d88)"
 readme = "README.md"
 license = {text = "MIT"}

@@ -265,6 +265,45 @@ def write_fdi_from_raw(out_path: Path, raw_data: bytes, geom: Geometry, fdd_type
     out_path.write_bytes(bytes(hdr) + raw_data)
 
 
+def write_hdi_from_raw(out_path: Path, raw_data: bytes, geom: Geometry, hdd_type: int = 0) -> None:
+    """Write an Anex86 .hdi image from raw HDD bytes."""
+    hdr = bytearray(4096)
+    struct.pack_into(
+        "<8I",
+        hdr,
+        0,
+        0,
+        hdd_type,
+        4096,
+        len(raw_data),
+        geom.sector_size,
+        geom.sectors,
+        geom.heads,
+        geom.cylinders,
+    )
+    out_path.write_bytes(bytes(hdr) + raw_data)
+
+
+def write_nhd_from_raw(out_path: Path, raw_data: bytes, geom: Geometry, comment: str = "") -> None:
+    """Write a T98-Next .nhd image from raw HDD bytes."""
+    hdr = bytearray(512)
+    hdr[0:15] = b"T98HDDIMAGE.R0\x00"
+    if comment:
+        cb = comment.encode("ascii", errors="ignore")[:0x100]
+        hdr[0x10 : 0x10 + len(cb)] = cb
+    struct.pack_into(
+        "<IIHHH",
+        hdr,
+        0x110,
+        512,
+        geom.cylinders,
+        geom.heads,
+        geom.sectors,
+        geom.sector_size,
+    )
+    out_path.write_bytes(bytes(hdr) + raw_data)
+
+
 def write_d88_from_raw(
     out_path: Path, raw_data: bytes, geom: Geometry, media_type: int = 0x20, name: str = "PC98FD"
 ) -> None:
